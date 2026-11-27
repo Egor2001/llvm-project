@@ -445,6 +445,8 @@ defm : BoolField<"msan-check-access-address", "true",
   "Report accesses through a pointer which has poisoned shadow">;
 defm : BoolField<"msan-check-constant-shadow", "true",
   "Insert checks for constant shadow values">;
+defm : BoolField<"msan-track-vararg-byvals", "false",
+  "Propagate shadow for variable arguments passed via by-value semantics">;
 defm : BoolField<"msan-disable-checks", "false",
   "Apply no_sanitize to the whole file">;
 defm : ValueField<"msan-disambiguate-warning-threshold", "int", "3",

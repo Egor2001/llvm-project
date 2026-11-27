@@ -154,11 +154,13 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/iterator_range.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -208,6 +210,7 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <tuple>
 
@@ -448,6 +451,7 @@ public:
 
 private:
   friend struct MemorySanitizerVisitor;
+  friend class VarArgByValHandler;
   friend struct VarArgHelperBase;
   friend class VarArgStackModelHelperBase;
   friend struct VarArgAMD64Helper;
@@ -8471,16 +8475,157 @@ struct MemorySanitizerVisitor : public InstVisitor<MemorySanitizerVisitor> {
   }
 };
 
+class VarArgByValHandler {
+public:
+  struct ByValDesc {
+    unsigned ArgNo;
+    unsigned ArgOffset;
+  };
+
+protected:
+  VarArgByValHandler(Function &F, MemorySanitizer &MS,
+                     MemorySanitizerVisitor &MSV)
+      : F(F), MS(MS), MSV(MSV) {}
+
+  VarArgByValHandler(const VarArgByValHandler &) = delete;
+  VarArgByValHandler &operator=(const VarArgByValHandler &) = delete;
+
+  virtual ~VarArgByValHandler() = default;
+
+  virtual std::pair<Value *, Value *>
+  getDstShadowOriginFromArgOffset(IRBuilder<> &IRB, Value *VAListTag,
+                                  Value *Offset) = 0;
+
+public:
+  template <typename ByValDescIterator>
+  void visitByValsForCallBase(CallBase &CB, IRBuilder<> &IRB,
+                              unsigned VAArgTLSSize,
+                              llvm::iterator_range<ByValDescIterator> ByVals) {
+    const DataLayout &DL = F.getDataLayout();
+    unsigned IntptrSize = DL.getTypeStoreSize(MS.IntptrTy);
+    unsigned Bottom = kParamTLSSize - IntptrSize;
+    Value *ByValSizePtr =
+        IRB.CreatePtrAddWithUnsignedOffset(MS.VAArgTLS, Bottom);
+    IRB.CreateStore(ConstantInt::get(MS.IntptrTy, 0), ByValSizePtr);
+    for (auto [ArgNo, ArgOffset] : ByVals) {
+      assert(CB.isByValArgument(ArgNo));
+      unsigned Size = DL.getTypeAllocSize(CB.getParamByValType(ArgNo));
+      Value *ShadowPtr =
+          prepareShadowPtrForByVal(IRB, ArgOffset, VAArgTLSSize, Bottom, Size);
+      if (ShadowPtr == nullptr)
+        break;
+
+      Bottom -= (llvm::alignTo(Size, IntptrSize) + 2 * IntptrSize);
+    }
+  }
+
+  void finalizeShadowForByVals(IRBuilder<> &IRB, Value *VAListTag,
+                               Value *VAArgTLSCopy) {
+    const DataLayout &DL = F.getDataLayout();
+
+    BasicBlock *CurrBB = IRB.GetInsertBlock();
+    BasicBlock::iterator InsertPt = IRB.GetInsertPoint();
+    BasicBlock *ExitBB =
+        CurrBB->splitBasicBlock(InsertPt, "_msarg_va_bv_exit_bb");
+    CurrBB->getTerminator()->eraseFromParent();
+
+    BasicBlock *CondBB =
+        BasicBlock::Create(*MS.C, "_msarg_va_bv_cond_bb", &F, ExitBB);
+    BasicBlock *BodyBB =
+        BasicBlock::Create(*MS.C, "_msarg_va_bv_body_bb", &F, ExitBB);
+
+    IRB.SetInsertPoint(CurrBB);
+    unsigned IntptrSize = DL.getTypeStoreSize(MS.IntptrTy);
+    int MinusIntptrSize = -static_cast<int>(IntptrSize);
+    Value *AlignPtrMask = ConstantInt::get(MS.IntptrTy, ~(IntptrSize - 1U));
+
+    unsigned InitOffset = kParamTLSSize - IntptrSize;
+    Value *InitPtr =
+        IRB.CreatePtrAddWithUnsignedOffset(VAArgTLSCopy, InitOffset);
+    IRB.CreateBr(CondBB);
+
+    IRB.SetInsertPoint(CondBB);
+    PHINode *PhiByValSizePtr = IRB.CreatePHI(IRB.getPtrTy(), 2);
+    PhiByValSizePtr->addIncoming(InitPtr, CurrBB);
+    Value *ByValSize = IRB.CreateLoad(MS.IntptrTy, PhiByValSizePtr);
+    Value *IsEndCond =
+        IRB.CreateICmpEQ(ByValSize, ConstantInt::getNullValue(MS.IntptrTy));
+    IRB.CreateCondBr(IsEndCond, BodyBB, ExitBB);
+
+    IRB.SetInsertPoint(BodyBB);
+    Value *ArgOffsetPtr =
+        IRB.CreatePtrAddWithSignedOffset(PhiByValSizePtr, MinusIntptrSize);
+    Value *ArgOffset = IRB.CreateLoad(MS.IntptrTy, ArgOffsetPtr);
+    Value *ShadowSrcPtr =
+        IRB.CreateGEP(IRB.getInt8Ty(), ArgOffsetPtr, IRB.CreateNeg(ByValSize));
+    ShadowSrcPtr = IRB.CreateIntrinsic(Intrinsic::ptrmask,
+                                       {ArgOffsetPtr->getType(), MS.IntptrTy},
+                                       {ShadowSrcPtr, AlignPtrMask});
+    auto [ShadowDstPtr, OriginDstPtr] =
+        getDstShadowOriginFromArgOffset(IRB, VAListTag, ArgOffset);
+    IRB.CreateMemCpy(ShadowDstPtr, Align(IntptrSize), ShadowSrcPtr,
+                     Align(IntptrSize), ByValSize);
+    Value *NextPtr =
+        IRB.CreatePtrAddWithSignedOffset(ShadowSrcPtr, MinusIntptrSize);
+    PhiByValSizePtr->addIncoming(NextPtr, IRB.GetInsertBlock());
+    IRB.CreateBr(CondBB);
+
+    IRB.SetInsertPoint(ExitBB->begin());
+  }
+
+private:
+  Value *prepareShadowPtrForByVal(IRBuilder<> &IRB, unsigned ArgOffset,
+                                  unsigned ArgOffMax, unsigned ByValBottom,
+                                  unsigned ByValSize) {
+    // [args===>|<intptr>| free space
+    // |<0>|<val-shadow>|<arg-off>|<val-size>|<===byvals]
+    const DataLayout &DL = F.getDataLayout();
+    unsigned IntptrSize = DL.getTypeStoreSize(MS.IntptrTy);
+    unsigned ByValSizeAligned = llvm::alignTo(ByValSize, Align(IntptrSize));
+    unsigned ArgOffMaxAligned = llvm::alignTo(ArgOffset, Align(IntptrSize));
+    if (ArgOffMaxAligned + ByValSizeAligned + 2 * IntptrSize > ByValBottom) {
+      return nullptr;
+    }
+    unsigned ByValShadowOff = ByValBottom - (ByValSizeAligned + 2 * IntptrSize);
+    Value *ByValShadowPtr = IRB.CreatePtrAddWithUnsignedOffset(
+        MS.VAArgTLS, ByValShadowOff, "_msarg_va_bv_s");
+    Value *ByValSizePtr =
+        IRB.CreatePtrAddWithUnsignedOffset(MS.VAArgTLS, ByValBottom);
+    Value *ArgOffsetPtr = IRB.CreatePtrAddWithUnsignedOffset(
+        MS.VAArgTLS, ByValBottom - IntptrSize);
+    Value *ByValNextPtr = IRB.CreatePtrAddWithUnsignedOffset(
+        MS.VAArgTLS, ByValShadowOff - IntptrSize);
+    IRB.CreateStore(ConstantInt::get(MS.IntptrTy, ByValSize), ByValSizePtr);
+    IRB.CreateStore(ConstantInt::get(MS.IntptrTy, ArgOffset), ArgOffsetPtr);
+    IRB.CreateStore(ConstantInt::getNullValue(MS.IntptrTy), ByValNextPtr);
+    return ByValShadowPtr;
+  }
+
+protected:
+  Function &F;
+  MemorySanitizer &MS;
+  MemorySanitizerVisitor &MSV;
+};
+
 struct VarArgHelperBase : public VarArgHelper {
   Function &F;
   MemorySanitizer &MS;
   MemorySanitizerVisitor &MSV;
   SmallVector<CallInst *, 16> VAStartInstrumentationList;
+  unsigned ParamTLSTailGap;
   const unsigned VAListTagSize;
 
   VarArgHelperBase(Function &F, MemorySanitizer &MS,
-                   MemorySanitizerVisitor &MSV, unsigned VAListTagSize)
-      : F(F), MS(MS), MSV(MSV), VAListTagSize(VAListTagSize) {}
+                   MemorySanitizerVisitor &MSV, unsigned VAListTagSize,
+                   bool TrackByVals = false)
+      : F(F), MS(MS), MSV(MSV), ParamTLSTailGap(0),
+        VAListTagSize(VAListTagSize) {
+    if (TrackByVals) {
+      const DataLayout &DL = F.getDataLayout();
+      unsigned IntptrSize = DL.getTypeStoreSize(MS.IntptrTy);
+      ParamTLSTailGap = IntptrSize;
+    }
+  }
 
   Value *getShadowAddrForVAArgument(IRBuilder<> &IRB, unsigned ArgOffset) {
     Value *Base = IRB.CreatePointerCast(MS.VAArgTLS, MS.IntptrTy);
@@ -8497,7 +8642,7 @@ struct VarArgHelperBase : public VarArgHelper {
   Value *getShadowPtrForVAArgument(IRBuilder<> &IRB, unsigned ArgOffset,
                                    unsigned ArgSize) {
     // Make sure we don't overflow __msan_va_arg_tls.
-    if (ArgOffset + ArgSize > kParamTLSSize)
+    if (ArgOffset + ArgSize > kParamTLSSize - ParamTLSTailGap)
       return nullptr;
     return getShadowPtrForVAArgument(IRB, ArgOffset);
   }
@@ -8516,7 +8661,7 @@ struct VarArgHelperBase : public VarArgHelper {
     // The tails of __msan_va_arg_tls is not large enough to fit full
     // value shadow, but it will be copied to backup anyway. Make it
     // clean.
-    if (BaseOffset >= kParamTLSSize)
+    if (BaseOffset >= kParamTLSSize - ParamTLSTailGap)
       return;
     Value *TailSize =
         ConstantInt::getSigned(IRB.getInt32Ty(), kParamTLSSize - BaseOffset);
@@ -8550,18 +8695,49 @@ struct VarArgHelperBase : public VarArgHelper {
 };
 
 class VarArgStackModelHelperBase : public VarArgHelperBase {
+private:
+  class VarArgByValStackModelHandler : public VarArgByValHandler {
+  public:
+    VarArgByValStackModelHandler(Function &F, MemorySanitizer &MS,
+                                 MemorySanitizerVisitor &MSV)
+        : VarArgByValHandler(F, MS, MSV) {}
+
+  private:
+    std::pair<Value *, Value *>
+    getDstShadowOriginFromArgOffset(IRBuilder<> &IRB, Value *VAListTag,
+                                    Value *Offset) override {
+      Value *RegSaveAreaPtrPtr = IRB.CreateIntToPtr(
+          IRB.CreatePtrToInt(VAListTag, MS.IntptrTy), MS.PtrTy);
+      Value *RegSaveAreaPtr = IRB.CreateLoad(MS.PtrTy, RegSaveAreaPtrPtr);
+      Value *ArgPtrPtr = IRB.CreateGEP(IRB.getInt8Ty(), RegSaveAreaPtr, Offset);
+      Value *ArgPtr = IRB.CreateLoad(MS.PtrTy, ArgPtrPtr);
+      return MSV.getShadowOriginPtr(ArgPtr, IRB, IRB.getInt8Ty(), Align(1),
+                                    false);
+    }
+  };
+
 public:
   VarArgStackModelHelperBase(Function &F, MemorySanitizer &MS,
                              MemorySanitizerVisitor &MSV,
-                             unsigned VAListTagSize)
-      : VarArgHelperBase(F, MS, MSV, VAListTagSize) {}
+                             unsigned VAListTagSize, bool UseByVals)
+      : VarArgHelperBase(F, MS, MSV, VAListTagSize) {
+    if (UseByVals) {
+      ByValHelper = std::make_unique<VarArgByValStackModelHandler>(F, MS, MSV);
+    }
+  }
+
+  VarArgByValHandler *getByValHandler() { return ByValHelper.get(); }
 
   void finalizeInstrumentation() override {
     assert(!VAArgSize && !VAArgTLSCopy &&
            "finalizeInstrumentation called twice");
     IRBuilder<> IRB(MSV.FnPrologueEnd);
     VAArgSize = IRB.CreateLoad(MS.IntptrTy, MS.VAArgOverflowSizeTLS);
+    Value *RegSaveAreSize = VAArgSize;
     Value *CopySize = VAArgSize;
+    if (ByValHelper != nullptr) {
+      CopySize = ConstantInt::get(MS.IntptrTy, kParamTLSSize);
+    }
 
     if (!VAStartInstrumentationList.empty()) {
       // If there is a va_start in this function, make a backup copy of
@@ -8594,13 +8770,17 @@ public:
           MSV.getShadowOriginPtr(RegSaveAreaPtr, IRB, IRB.getInt8Ty(),
                                  Alignment, /*isStore*/ true);
       IRB.CreateMemCpy(RegSaveAreaShadowPtr, Alignment, VAArgTLSCopy, Alignment,
-                       CopySize);
+                       RegSaveAreSize);
+      if (ByValHelper != nullptr) {
+        ByValHelper->finalizeShadowForByVals(IRB, VAListTag, VAArgTLSCopy);
+      }
     }
   }
 
 private:
   AllocaInst *VAArgTLSCopy = nullptr;
   Value *VAArgSize = nullptr;
+  std::unique_ptr<VarArgByValStackModelHandler> ByValHelper = nullptr;
 };
 
 /// AMD64-specific implementation of VarArgHelper.
@@ -9066,7 +9246,8 @@ struct VarArgAArch64Helper : public VarArgHelperBase {
 struct VarArgPowerPC64Helper : public VarArgStackModelHelperBase {
   VarArgPowerPC64Helper(Function &F, MemorySanitizer &MS,
                         MemorySanitizerVisitor &MSV)
-      : VarArgStackModelHelperBase(F, MS, MSV, /*VAListTagSize=*/8) {}
+      : VarArgStackModelHelperBase(F, MS, MSV, /*VAListTagSize=*/8,
+                                   /*UseByVals=*/false) {}
 
   void visitCallBase(CallBase &CB, IRBuilder<> &IRB) override {
     // For PowerPC, we need to deal with alignment of stack arguments -
@@ -9181,20 +9362,98 @@ struct VarArgPowerPC32Helper : public VarArgHelperBase {
     uint64_t ArgSize;
   };
 
+  class VarArgByValPowerPC32Handler : public VarArgByValHandler {
+  public:
+    VarArgByValPowerPC32Handler(Function &F, MemorySanitizer &MS,
+                                MemorySanitizerVisitor &MSV)
+        : VarArgByValHandler(F, MS, MSV) {}
+
+  private:
+    std::pair<Value *, Value *>
+    getDstShadowOriginFromArgOffset(IRBuilder<> &IRB, Value *VAListTag,
+                                    Value *Offset) override {
+      Value *VAListRepr = IRB.CreatePtrToInt(VAListTag, MS.IntptrTy);
+
+      // In PPC32 va_list_tag is a struct
+      Value *RegSaveAreaPtrPtr =
+          IRB.CreateAdd(VAListRepr, ConstantInt::get(MS.IntptrTy, 8));
+      Value *OverflowAreaPtrPtr =
+          IRB.CreateAdd(VAListRepr, ConstantInt::get(MS.IntptrTy, 12));
+
+      RegSaveAreaPtrPtr = IRB.CreateIntToPtr(RegSaveAreaPtrPtr, MS.PtrTy);
+      OverflowAreaPtrPtr = IRB.CreateIntToPtr(OverflowAreaPtrPtr, MS.PtrTy);
+
+      Value *RegSaveAreaPtr = IRB.CreateLoad(MS.PtrTy, RegSaveAreaPtrPtr);
+      Value *OverflowAreaPtr = IRB.CreateLoad(MS.PtrTy, OverflowAreaPtrPtr);
+
+      BasicBlock *CurrBB = IRB.GetInsertBlock();
+      BasicBlock::iterator InsertPt = IRB.GetInsertPoint();
+
+      BasicBlock *MergeBB;
+      if (CurrBB->hasTerminator()) {
+        if (InsertPt == CurrBB->end())
+          InsertPt = CurrBB->getTerminator()->getIterator();
+
+        MergeBB =
+            CurrBB->splitBasicBlock(InsertPt, "_msarg_va_bv_ppc32_merge_bb");
+        CurrBB->getTerminator()->eraseFromParent();
+      } else {
+        MergeBB = BasicBlock::Create(*MS.C, "_msarg_va_bv_ppc32_merge_bb", &F,
+                                     CurrBB->getNextNode());
+        MergeBB->splice(MergeBB->end(), CurrBB, InsertPt, CurrBB->end());
+      }
+
+      BasicBlock *ThenBB =
+          BasicBlock::Create(*MS.C, "_msarg_va_bv_ppc32_then_bb", &F, MergeBB);
+      BasicBlock *ElseBB =
+          BasicBlock::Create(*MS.C, "_msarg_va_bv_ppc32_else_bb", &F, MergeBB);
+
+      Value *OverflowOffset =
+          ConstantInt::get(MS.IntptrTy, kPowerPC32OverflowArgBase);
+      Value *CondIsReg = IRB.CreateICmpSLT(Offset, OverflowOffset);
+      IRB.CreateCondBr(CondIsReg, ThenBB, ElseBB);
+
+      IRB.SetInsertPoint(ThenBB);
+      Value *ThenPtr = IRB.CreateGEP(IRB.getInt8Ty(), RegSaveAreaPtr, Offset);
+      IRB.CreateBr(MergeBB);
+
+      IRB.SetInsertPoint(ElseBB);
+      Value *RelOffset = IRB.CreateSub(Offset, OverflowOffset);
+      Value *ElsePtr =
+          IRB.CreateGEP(IRB.getInt8Ty(), OverflowAreaPtr, RelOffset);
+      IRB.CreateBr(MergeBB);
+
+      IRB.SetInsertPoint(MergeBB->begin());
+      PHINode *PhiArgPtrPtr =
+          IRB.CreatePHI(IRB.getPtrTy(), 2, "_msarg_va_bv_ppc32_ptr");
+      PhiArgPtrPtr->addIncoming(ThenPtr, ThenBB);
+      PhiArgPtrPtr->addIncoming(ElsePtr, ElseBB);
+
+      Value *ArgPtr = IRB.CreateLoad(MS.PtrTy, PhiArgPtrPtr);
+
+      return MSV.getShadowOriginPtr(ArgPtr, IRB, IRB.getInt8Ty(), Align(1),
+                                    false);
+    }
+  };
+
   bool IsSoftFloatABI = false;
   bool HasSPE = false;
   AllocaInst *VAArgTLSCopy = nullptr;
   Value *VAArgDesc = nullptr;
+  std::unique_ptr<VarArgByValPowerPC32Handler> ByValHelper = nullptr;
 
   VarArgPowerPC32Helper(Function &F, MemorySanitizer &MS,
-                        MemorySanitizerVisitor &MSV)
-      : VarArgHelperBase(F, MS, MSV, /*VAListTagSize=*/12),
+                        MemorySanitizerVisitor &MSV, bool TrackByVals)
+      : VarArgHelperBase(F, MS, MSV, /*VAListTagSize=*/12, TrackByVals),
         IsSoftFloatABI(F.getFnAttribute("use-soft-float").getValueAsBool()) {
     Attribute TFAttr = F.getFnAttribute("target-features");
     if (TFAttr.isValid()) {
       SmallVector<StringRef, 6> Features;
       TFAttr.getValueAsString().split(Features, ',');
       HasSPE = is_contained(Features, "+spe");
+    }
+    if (TrackByVals) {
+      ByValHelper = std::make_unique<VarArgByValPowerPC32Handler>(F, MS, MSV);
     }
   }
 
@@ -9276,6 +9535,8 @@ struct VarArgPowerPC32Helper : public VarArgHelperBase {
     const DataLayout &DL = F.getDataLayout();
     unsigned IntptrSize = DL.getTypeStoreSize(MS.IntptrTy);
     unsigned DoubleSize = DL.getTypeStoreSize(Type::getDoubleTy(*MS.C));
+
+    SmallVector<typename VarArgByValHandler::ByValDesc, 4> ByValDescs;
     for (const auto &[ArgNo, A] : llvm::enumerate(CB.args())) {
       bool IsFixed = ArgNo < CB.getFunctionType()->getNumParams();
       auto ArgAttr = classifyArgument(CB, ArgNo, A);
@@ -9283,10 +9544,18 @@ struct VarArgPowerPC32Helper : public VarArgHelperBase {
       uint64_t Offset = 0;
 
       if (ArgAttr.Kind == ArgKind::ByVal) {
-        if (GrArgOffset < GrArgBase + kPowerPC32GrArgSize)
+        if (GrArgOffset < GrArgBase + kPowerPC32GrArgSize) {
           GrArgOffset += IntptrSize;
-        else
+          if (CB.isByValArgument(ArgNo) && !IsFixed)
+            ByValDescs.push_back(
+                {static_cast<unsigned>(ArgNo), GrArgOffset - GrArgBase});
+        } else {
           OverflowArgOffset += IntptrSize;
+          if (CB.isByValArgument(ArgNo) && !IsFixed)
+            ByValDescs.push_back({static_cast<unsigned>(ArgNo),
+                                  OverflowArgOffset - OverflowArgBase +
+                                      kPowerPC32OverflowArgBase});
+        }
         continue;
       }
 
@@ -9363,6 +9632,12 @@ struct VarArgPowerPC32Helper : public VarArgHelperBase {
           OverflowArgBase = OverflowArgOffset;
         break;
       }
+    }
+
+    if (ByValHelper != nullptr) {
+      auto DescRange = llvm::make_range(ByValDescs.begin(), ByValDescs.end());
+      ByValHelper->visitByValsForCallBase(
+          CB, IRB, OverflowArgOffset - OverflowArgBase, DescRange);
     }
 
     assert(GrTotalCount < 16);
@@ -9497,6 +9772,10 @@ struct VarArgPowerPC32Helper : public VarArgHelperBase {
             IRB.CreateIntToPtr(OverflowVAArgTLSCopyPtr, MS.PtrTy);
         IRB.CreateMemCpy(OverflowAreaShadowPtr, Alignment,
                          OverflowVAArgTLSCopyPtr, Alignment, OverflowSize);
+      }
+
+      if (ByValHelper != nullptr) {
+        ByValHelper->finalizeShadowForByVals(IRB, VAListTag, VAArgTLSCopy);
       }
     }
   }
@@ -9787,7 +10066,8 @@ struct VarArgSystemZHelper : public VarArgHelperBase {
 struct VarArgI386Helper : public VarArgStackModelHelperBase {
   VarArgI386Helper(Function &F, MemorySanitizer &MS,
                    MemorySanitizerVisitor &MSV)
-      : VarArgStackModelHelperBase(F, MS, MSV, /*VAListTagSize=*/4) {}
+      : VarArgStackModelHelperBase(F, MS, MSV, /*VAListTagSize=*/4,
+                                   /*UseByVals=*/false) {}
 
   void visitCallBase(CallBase &CB, IRBuilder<> &IRB) override {
     const DataLayout &DL = F.getDataLayout();
@@ -9850,7 +10130,8 @@ struct VarArgI386Helper : public VarArgStackModelHelperBase {
 struct VarArgGenericHelper : public VarArgStackModelHelperBase {
   VarArgGenericHelper(Function &F, MemorySanitizer &MS,
                       MemorySanitizerVisitor &MSV, const unsigned VAListTagSize)
-      : VarArgStackModelHelperBase(F, MS, MSV, VAListTagSize) {}
+      : VarArgStackModelHelperBase(F, MS, MSV, VAListTagSize,
+                                   /*UseByVals=*/false) {}
 
   void visitCallBase(CallBase &CB, IRBuilder<> &IRB) override {
     unsigned VAArgOffset = 0;
@@ -9930,7 +10211,8 @@ static VarArgHelper *CreateVarArgHelper(Function &Func, MemorySanitizer &Msan,
   // On PowerPC32 VAListTag is a struct
   // {char, char, i16 padding, char *, char *}
   if (TargetTriple.isPPC32())
-    return new VarArgPowerPC32Helper(Func, Msan, Visitor);
+    return new VarArgPowerPC32Helper(Func, Msan, Visitor,
+                                     Visitor.Opts.msan_track_vararg_byvals);
 
   if (TargetTriple.isPPC64())
     return new VarArgPowerPC64Helper(Func, Msan, Visitor);
